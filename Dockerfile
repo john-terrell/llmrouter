@@ -1,5 +1,4 @@
-# Deploy image for homelab-tf applications/strata-router.tf, which builds this
-# on each host's daemon. No dependencies, so the builder is a bare rustc over
+# Deploy image: no dependencies, so the builder is a bare rustc over
 # src/main.rs; the runtime is plain alpine. (The nix flake builds the same
 # source for local dev; nix itself is not needed to deploy.)
 FROM rust:1-alpine AS build

@@ -1,22 +1,22 @@
-//! Least-busy OpenAI-compatible router for the homelab Strata fleet.
+//! Least-busy OpenAI-compatible router for a fleet of inference engines.
 //!
 //! std-only on purpose: no dependencies, so the deploy image is just
 //! `rustc -O` over this file (see Dockerfile) and `cargo`/`nix build` are
-//! equally trivial. Deployed on every GPU host (homelab-tf
-//! applications/strata-router.tf); a keepalived VIP floats to whichever host
-//! answers, so the harness points at one address.
+//! equally trivial. Deployed one instance per engine host; a floating VIP
+//! (e.g. keepalived) typically fronts the hosts so clients point at one
+//! address. Everything deployment-specific comes from the environment.
 //!
-//! Routing: every healthy upstream carries the same single model (qwen4), so
-//! the only decision is load - fewest in-flight requests wins. Health comes
-//! from a 5 s /health poller plus immediate demotion on a connect or
-//! first-response failure. Responses pass through with their framing intact
-//! (chunked SSE stays chunked); a request is retried on another upstream only
-//! if nothing has been sent to the client yet.
+//! Routing: every healthy upstream carries the same model(s), so the only
+//! decision is load - fewest in-flight requests wins. Health comes from a
+//! 5 s /health poller plus immediate demotion on a connect or first-response
+//! failure. Responses pass through with their framing intact (chunked SSE
+//! stays chunked); a request is retried on another upstream only if nothing
+//! has been sent to the client yet.
 //!
 //! Env:
 //!   STRATA_API_KEY    required client key AND the key used toward upstreams
 //!   ROUTER_UPSTREAMS  comma-separated base URLs, e.g.
-//!                     http://10.10.4.51:8080,http://10.10.3.95:8080
+//!                     http://engine-a:8080,http://engine-b:8080
 //!   ROUTER_PORT       listen port (default 8180)
 
 use std::env;
