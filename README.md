@@ -25,20 +25,31 @@ addresses, API key, listen port) comes from the environment.
 - **Retry:** a request is retried on another upstream only if nothing has been
   sent to the client yet. Responses pass through with framing intact (chunked
   SSE stays chunked).
-- **Endpoints:** `GET /health` (no auth: upstream list + inflight),
+- **Endpoints:** `GET /` (stats dashboard, no auth), `GET /api/stats` (same
+  data as JSON, no auth), `GET /health` (no auth: upstream list + inflight),
   `GET /v1/models` (aggregated across upstreams), everything else proxied
   verbatim. The router adds no routes and translates nothing between API
   shapes; clients must use base URLs ending in `/v1`.
-- **Auth:** every request except `/health` needs `Authorization: Bearer
-  <STRATA_API_KEY>`; the same key is used toward the upstreams.
+- **Auth:** every request except `/health`, `/`, `/api/stats`, and
+  `/favicon.ico` needs `Authorization: Bearer <STRATA_API_KEY>`; the same
+  key is used toward the upstreams.
 
 ## Configuration (env)
 
 | Var | Meaning |
 |---|---|
 | `STRATA_API_KEY` | required; client key AND upstream key |
-| `ROUTER_UPSTREAMS` | comma-separated base URLs, e.g. `http://engine-a:8080,http://engine-b:8080` |
+| `ROUTER_UPSTREAMS` | comma-separated base URLs, e.g. `http://engine-a:8080,http://engine-b:8080`; optional `?slots=N` per entry sets the capacity shown on the dashboard |
 | `ROUTER_PORT` | listen port (default 8180) |
+
+## Dashboard
+
+`GET /` serves a self-contained stats page (no external assets, dark/light
+aware, auto-refreshes every 2 s): router totals — requests, active streams,
+failovers, errors, uptime — and one card per upstream: health, current
+streams, slots used vs free (optional `?slots=N` per upstream), request/error
+counters, and last probe state. `GET /api/stats` returns the same data as
+JSON. Like `/health`, both are unauthenticated.
 
 ## Build & run
 
