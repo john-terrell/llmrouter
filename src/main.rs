@@ -17,7 +17,7 @@
 //! /health); the same data as JSON at `/api/stats`.
 //!
 //! Env:
-//!   STRATA_API_KEY    required client key AND the key used toward upstreams
+//!   ROUTER_API_KEY    required client key AND the key used toward upstreams
 //!   ROUTER_UPSTREAMS  comma-separated base URLs, e.g.
 //!                     http://engine-a:8080,http://engine-b:8080
 //!   ROUTER_PORT       listen port (default 8180)
@@ -59,7 +59,7 @@ struct Stats {
 type Shared = Arc<Mutex<Stats>>;
 
 fn main() {
-    let api_key = env::var("STRATA_API_KEY").expect("STRATA_API_KEY is required");
+    let api_key = env::var("ROUTER_API_KEY").expect("ROUTER_API_KEY is required");
     let port: u16 = env::var("ROUTER_PORT")
         .map(|v| v.parse().expect("ROUTER_PORT must be a number"))
         .unwrap_or(8180);
