@@ -897,7 +897,7 @@ function fmtUptime(s){
 function slotList(u){
   if(u.slots==null)return '';
   const holds=u.slot_holds||[];
-  if(!holds.some(h=>h.project&&h.project!=='unknown'))return '';
+  if(!holds.length)return '';
   let out='<div class="slotlist">';
   for(let n=1;n<=u.slots;n++){
     const h=holds.find(h=>h.slot===n);
