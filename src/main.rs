@@ -16,6 +16,13 @@
 //! Ops: a read-only stats dashboard is served at `/` (HTML, no auth, like
 //! /health); the same data as JSON at `/api/stats`.
 //!
+//! Architecture: one thread per connection plus a single health-poller
+//! thread. All shared state lives in one `Arc<Mutex<Stats>>`; locks are held
+//! only for bookkeeping, never across I/O. The HTTP layer is hand-rolled:
+//! `read_head` parses a request head, routing picks an upstream, and
+//! `proxy_one` re-sends the request with `Connection: close` and copies the
+//! response body with its framing intact.
+//!
 //! Env:
 //!   ROUTER_API_KEY    required client key AND the key used toward upstreams
 //!   ROUTER_UPSTREAMS  comma-separated base URLs, e.g.
@@ -29,12 +36,19 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Read timeout for proxied engine responses; generation can run for minutes.
 const READ_TIMEOUT: Duration = Duration::from_secs(600); // generation can be slow
+/// TCP connect budget for one upstream attempt.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Budget for a single /health probe; a busy engine can be slow to answer.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(6); // a busy engine can be slow to /health
+/// Sleep between health-poller sweeps.
 const HEALTH_INTERVAL: Duration = Duration::from_secs(5);
+/// Buffer size for response-body copies.
 const COPY_BUF: usize = 65536;
 
+/// One configured engine endpoint. Mutated only while the `Stats` lock is
+/// held; read by the poller thread and by every connection thread.
 struct Upstream {
     host: String,
     port: u16,
@@ -48,6 +62,7 @@ struct Upstream {
     last_probe_ms: Option<u64>, // None until the first probe completes
 }
 
+/// Router-wide counters plus the upstream table: the single shared state.
 struct Stats {
     started: Instant,
     requests_total: u64, // client requests routed
@@ -56,8 +71,12 @@ struct Stats {
     upstreams: Vec<Upstream>,
 }
 
+/// Handle to the shared state, cloned into every connection thread and the
+/// health poller.
 type Shared = Arc<Mutex<Stats>>;
 
+/// Entry point: read env (fail fast on bad config), spawn the health poller,
+/// then accept connections and serve each on its own thread.
 fn main() {
     let api_key = env::var("ROUTER_API_KEY").expect("ROUTER_API_KEY is required");
     let port: u16 = env::var("ROUTER_PORT")
@@ -77,6 +96,8 @@ fn main() {
 
     let probe_shared = Arc::clone(&shared);
     thread::spawn(move || loop {
+        // Snapshot the target list under the lock; the probes themselves run
+        // outside it so a slow engine never blocks request bookkeeping.
         let targets: Vec<(usize, String, u16)> = {
             let st = probe_shared.lock().unwrap();
             st.upstreams.iter().enumerate().map(|(i, u)| (i, u.host.clone(), u.port)).collect()
@@ -97,6 +118,8 @@ fn main() {
                 u.probe_fails = 0;
             } else {
                 u.probe_fails += 1;
+                // Two-strike demotion: one slow probe must not flap an
+                // upstream out of rotation.
                 if u.probe_fails >= 2 {
                     u.healthy = false;
                 }
@@ -123,6 +146,10 @@ fn main() {
     }
 }
 
+/// Parse `ROUTER_UPSTREAMS`: comma-separated `http://host[:port]` entries with
+/// an optional `?slots=N` query. The scheme and trailing slashes are stripped,
+/// a missing port defaults to 80, and empty entries are ignored. A bad port is
+/// a config error: panic at startup rather than fail later per request.
 fn parse_upstreams(raw: &str) -> Vec<Upstream> {
     raw.split(',')
         .map(str::trim)
@@ -154,6 +181,8 @@ fn parse_upstreams(raw: &str) -> Vec<Upstream> {
 }
 
 /// Optional per-upstream capacity shown on the dashboard: `http://host:port?slots=N`.
+/// The name match is case-insensitive; an absent or unparseable value degrades
+/// to "no capacity configured" rather than an error.
 fn parse_slots(query: &str) -> Option<usize> {
     query.split('&').find_map(|pair| {
         let (name, value) = pair.split_once('=')?;
@@ -167,6 +196,10 @@ fn parse_slots(query: &str) -> Option<usize> {
 
 // ---------- client side ----------
 
+/// Serve one client connection: parse the request head, answer the
+/// unauthenticated ops routes, require the Bearer key for everything else,
+/// and proxy the rest. Returns only on I/O error; protocol errors are
+/// answered with a status, not propagated.
 fn handle(mut stream: TcpStream, shared: Shared, api_key: String) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(60)))?;
@@ -195,6 +228,8 @@ fn handle(mut stream: TcpStream, shared: Shared, api_key: String) -> io::Result<
             _ => {}
         }
     }
+    // The ops routes above are unauthenticated by design; everything else
+    // needs the configured key, exact-match Bearer scheme.
     let authorized = header(&headers, "authorization") == Some(format!("Bearer {api_key}"));
     if !authorized {
         return reply_json(&mut stream, 401, r#"{"error":{"message":"missing or invalid API key","type":"auth_error"}}"#);
@@ -206,6 +241,9 @@ fn handle(mut stream: TcpStream, shared: Shared, api_key: String) -> io::Result<
     proxy(&mut stream, &shared, &api_key, &method, &path, content_type.as_deref(), body)
 }
 
+/// `GET /health`: liveness for keepalived track scripts and humans. 200 while
+/// at least one upstream is healthy, 503 otherwise. Never blocks on upstream
+/// I/O - it reports the poller's last known state.
 fn health_reply(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
     let states: Vec<String> = {
         let st = shared.lock().unwrap();
@@ -223,6 +261,9 @@ fn health_reply(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
     reply_json(stream, status, &body)
 }
 
+/// `GET /v1/models`: aggregate the model list across healthy upstreams,
+/// deduplicated by id, first-seen order. An upstream that errors during the
+/// fetch is demoted immediately (its list is stale at best).
 fn models_reply(stream: &mut TcpStream, shared: &Shared, api_key: &str) -> io::Result<()> {
     let targets: Vec<(String, u16)> = {
         let st = shared.lock().unwrap();
@@ -250,11 +291,16 @@ fn models_reply(stream: &mut TcpStream, shared: &Shared, api_key: &str) -> io::R
     reply_json(stream, 200, &body)
 }
 
+/// Why a proxied attempt failed; decides whether failover is safe.
 enum ProxyFail {
     Pre,  // nothing sent to the client yet; another upstream is safe
     Post, // a partial response went out; retrying would duplicate output
 }
 
+/// Route one client request to the healthy upstream with the fewest in-flight
+/// requests, failing over on pre-response errors. The candidate order is
+/// fixed when the request starts, so a demotion mid-request does not reshuffle
+/// remaining attempts. Updates the router-wide and per-upstream counters.
 fn proxy(
     stream: &mut TcpStream,
     shared: &Shared,
@@ -307,6 +353,11 @@ fn proxy(
     reply_json(stream, 503, r#"{"error":{"message":"no healthy upstream","type":"upstream_error"}}"#)
 }
 
+/// One attempt at one upstream: connect, re-send the request with
+/// `Connection: close` and the Bearer key, then copy the response head and
+/// body back to the client with the body's framing intact (chunked stays
+/// chunked). Failures before the first client byte are `Pre` (safe to retry
+/// elsewhere); anything after is `Post` (the client already committed).
 fn proxy_one(
     stream: &mut TcpStream,
     host: &str,
@@ -371,12 +422,18 @@ fn proxy_one(
 
 // ---------- shared HTTP bits ----------
 
+/// Resolve and connect with `CONNECT_TIMEOUT`. Only the first resolved
+/// address is tried; a multi-address host that fails on its first address
+/// fails the attempt (the poller and failover retry on the next sweep).
 fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
     let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
     let addr = addrs.into_iter().next().ok_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no address"))?;
     TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
 }
 
+/// Read a status/request line plus headers up to the blank line. Headers come
+/// back in wire order, name and value trimmed; lines without a `:` are
+/// skipped. An empty first line is `UnexpectedEof`, not an empty head.
 fn read_head<R: BufRead>(reader: &mut R) -> io::Result<(String, Vec<(String, String)>)> {
     let mut first = String::new();
     reader.read_line(&mut first)?;
@@ -397,10 +454,15 @@ fn read_head<R: BufRead>(reader: &mut R) -> io::Result<(String, Vec<(String, Str
     Ok((first.trim_end().to_string(), headers))
 }
 
+/// Case-insensitive header lookup by name.
 fn header(headers: &[(String, String)], name: &str) -> Option<String> {
     headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
 }
 
+/// Minimal GET used by the health poller and the /v1/models aggregation:
+/// connect, send, read the head, then read the body by chunked /
+/// content-length / until-EOF. The body is lossy-UTF8; callers only ever
+/// parse engine-generated JSON from it.
 fn http_get(host: &str, port: u16, path: &str, api_key: Option<&str>, timeout: Duration) -> io::Result<(u16, String)> {
     let mut conn = connect(host, port)?;
     conn.set_read_timeout(Some(timeout))?;
@@ -425,6 +487,8 @@ fn http_get(host: &str, port: u16, path: &str, api_key: Option<&str>, timeout: D
     Ok((status, String::from_utf8_lossy(&body).into_owned()))
 }
 
+/// Decode a chunked body into one buffer: chunk payloads concatenated, the
+/// terminating zero chunk and any trailers consumed.
 fn read_chunked<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
@@ -441,6 +505,8 @@ fn read_chunked<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
     }
 }
 
+/// Read one chunk-size line as hex; chunk extensions (`;name=value`) are
+/// ignored. A malformed size is `InvalidData`.
 fn read_chunk_size<R: BufRead>(reader: &mut R) -> io::Result<usize> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -448,6 +514,7 @@ fn read_chunk_size<R: BufRead>(reader: &mut R) -> io::Result<usize> {
     usize::from_str_radix(hex, 16).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// Consume lines until the blank line that ends a chunked body.
 fn drain_trailers<R: BufRead>(reader: &mut R) -> io::Result<()> {
     loop {
         let mut line = String::new();
@@ -458,6 +525,8 @@ fn drain_trailers<R: BufRead>(reader: &mut R) -> io::Result<()> {
     }
 }
 
+/// Copy exactly `n` bytes; a short reader is `UnexpectedEof` ("short body")
+/// so a truncated upstream response fails the attempt instead of hanging.
 fn copy_exact<R: Read, W: Write>(reader: &mut R, writer: &mut W, n: usize) -> io::Result<()> {
     let mut buf = vec![0u8; COPY_BUF];
     let mut remaining = n;
@@ -473,6 +542,8 @@ fn copy_exact<R: Read, W: Write>(reader: &mut R, writer: &mut W, n: usize) -> io
     Ok(())
 }
 
+/// Copy until the reader ends (bodies with neither chunked nor
+/// content-length framing).
 fn copy_until_eof<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<()> {
     let mut buf = vec![0u8; COPY_BUF];
     loop {
@@ -486,6 +557,8 @@ fn copy_until_eof<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> io::Resu
 
 /// Re-emits the chunk framing rather than piping raw bytes, so the client
 /// sees well-formed chunked encoding even across keep-alive quirks.
+/// Chunk sizes are re-emitted in lowercase hex and trailers are passed
+/// through verbatim.
 fn copy_chunked<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<()> {
     loop {
         let size = read_chunk_size(reader)?;
@@ -503,10 +576,15 @@ fn copy_chunked<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> io::Res
         }
         write!(writer, "{size:x}\r\n")?;
         copy_exact(reader, writer, size)?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf)?; // the chunk's CRLF terminator, consumed not re-emitted
         writer.write_all(b"\r\n")?;
     }
 }
 
+/// Write a complete HTTP/1.1 response: `Content-Length`, `Cache-Control:
+/// no-store`, `Connection: close`. Reason phrases cover the statuses this
+/// router emits; anything else gets a generic one.
 fn reply(stream: &mut TcpStream, status: u16, content_type: &str, body: &str) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
@@ -523,6 +601,7 @@ fn reply(stream: &mut TcpStream, status: u16, content_type: &str, body: &str) ->
     stream.flush()
 }
 
+/// `reply` with an `application/json` content type.
 fn reply_json(stream: &mut TcpStream, status: u16, body: &str) -> io::Result<()> {
     reply(stream, status, "application/json", body)
 }
@@ -530,6 +609,7 @@ fn reply_json(stream: &mut TcpStream, status: u16, body: &str) -> io::Result<()>
 /// Pull the model objects out of a /v1/models payload without a JSON crate:
 /// balanced-brace scan after `"data":[`, ids by quoted-string scan. The
 /// payloads here are engine-generated: flat strings, no escapes in ids.
+/// Objects without an `"id"` are skipped.
 fn extract_models(body: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let bytes = body.as_bytes();
@@ -537,6 +617,7 @@ fn extract_models(body: &str) -> Vec<(String, String)> {
     let Some(bracket) = body[data_at..].find('[') else { return out };
     let mut i = data_at + bracket + 1;
     while i < bytes.len() {
+        // Skip whitespace and the commas between objects.
         while i < bytes.len() && (bytes[i] as char).is_whitespace() || (i < bytes.len() && bytes[i] == b',') {
             i += 1;
         }
@@ -584,6 +665,10 @@ fn extract_models(body: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Scan out the `"id"` string value from one model object. A backslash skips
+/// the next byte so an escaped quote inside the string does not end it; the
+/// raw slice (escapes included) is returned, which is fine for engine ids
+/// because they are flat strings. Unterminated string: `None`.
 fn extract_id(object: &str) -> Option<String> {
     let at = object.find("\"id\"")?;
     let colon = object[at..].find(':')? + at;
@@ -605,8 +690,12 @@ fn extract_id(object: &str) -> Option<String> {
 
 // ---------- web dashboard ----------
 
+/// Inline favicon so the dashboard needs no external assets.
 const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#12161f"/><g fill="none" stroke="#5aa2ff" stroke-width="2"><path d="M16 16V7M16 16l8 4.6M16 16l-8 4.6"/></g><circle cx="16" cy="16" r="3.4" fill="#5aa2ff"/><circle cx="16" cy="7" r="2" fill="#5aa2ff"/><circle cx="24" cy="20.6" r="2" fill="#5aa2ff"/><circle cx="8" cy="20.6" r="2" fill="#5aa2ff"/></svg>"##;
 
+/// The whole dashboard: self-contained HTML+CSS+JS (no external assets),
+/// dark/light aware, polling /api/stats every 2 s and rendering router
+/// totals plus one card per upstream (streams, slots, probe latency).
 const DASHBOARD_HTML: &str = r##"<!doctype html>
 <html lang="en">
 <head>
@@ -750,14 +839,19 @@ tick();setInterval(tick,2000);
 </body>
 </html>"##;
 
+/// `GET /`: the dashboard HTML.
 fn dashboard_reply(stream: &mut TcpStream) -> io::Result<()> {
     reply(stream, 200, "text/html; charset=utf-8", DASHBOARD_HTML)
 }
 
+/// `GET /favicon.ico`: the inline SVG icon.
 fn favicon_reply(stream: &mut TcpStream) -> io::Result<()> {
     reply(stream, 200, "image/svg+xml", FAVICON_SVG)
 }
 
+/// `GET /api/stats`: the dashboard's JSON source - router totals plus one
+/// object per upstream (health, inflight, slots, counters, last probe).
+/// Built by hand with `json_escape`; the dashboard polls this every 2 s.
 fn stats_reply(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
     let body = {
         let st = shared.lock().unwrap();
@@ -790,6 +884,9 @@ fn stats_reply(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
     reply(stream, 200, "application/json", &body)
 }
 
+/// Escape a string for embedding in a JSON string literal (stats_reply builds
+/// JSON by hand): quotes, backslash, the common whitespace escapes, and other
+/// control characters as \u00xx.
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -804,4 +901,164 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+// ---------- tests ----------
+
+/// Unit tests for the pure logic: config parsing, the hand-rolled HTTP head
+/// and chunked-body readers, the body copiers, and the /v1/models scans.
+/// `cargo test` runs these; the deploy path (`rustc -O src/main.rs`) strips
+/// the whole module via cfg(test).
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// `ROUTER_UPSTREAMS` parsing: scheme and trailing slashes stripped,
+    /// missing port defaults to 80, blank entries ignored, `?slots=` carried
+    /// onto the upstream, and fresh upstreams start healthy and idle.
+    #[test]
+    fn parse_upstreams_basics() {
+        let ups = parse_upstreams("http://a:1, http://b/, ,http://c:2?slots=4");
+        assert_eq!(ups.len(), 3);
+        assert_eq!((ups[0].host.as_str(), ups[0].port), ("a", 1));
+        assert_eq!((ups[1].host.as_str(), ups[1].port), ("b", 80));
+        assert_eq!((ups[2].host.as_str(), ups[2].port, ups[2].slots), ("c", 2, Some(4)));
+        assert!(ups.iter().all(|u| u.healthy && u.inflight == 0 && u.requests == 0));
+        assert!(parse_upstreams("").is_empty());
+    }
+
+    /// A bad port is a startup config error: panic at parse time, not later
+    /// per request.
+    #[test]
+    #[should_panic(expected = "bad upstream port")]
+    fn parse_upstreams_rejects_bad_port() {
+        parse_upstreams("http://a:notaport");
+    }
+
+    /// `?slots=`: case-insensitive name, may sit among other params, and an
+    /// absent or unparseable value degrades to no capacity rather than an
+    /// error.
+    #[test]
+    fn parse_slots_variants() {
+        assert_eq!(parse_slots("slots=4"), Some(4));
+        assert_eq!(parse_slots("x=1&Slots=2"), Some(2));
+        assert_eq!(parse_slots("x=1"), None);
+        assert_eq!(parse_slots("slots=abc"), None);
+        assert_eq!(parse_slots(""), None);
+    }
+
+    /// Header lookup ignores case and misses cleanly.
+    #[test]
+    fn header_lookup_is_case_insensitive() {
+        let h = vec![("Content-Type".to_string(), "text/plain".to_string())];
+        assert_eq!(header(&h, "content-type").as_deref(), Some("text/plain"));
+        assert_eq!(header(&h, "x-missing"), None);
+    }
+
+    /// `read_head` splits the first line from the headers and stops at the
+    /// blank line; the body after it stays unread.
+    #[test]
+    fn read_head_splits_line_and_headers() {
+        let mut r = Cursor::new(b"HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\n\r\nbody".to_vec());
+        let (line, headers) = read_head(&mut r).unwrap();
+        assert_eq!(line, "HTTP/1.1 200 OK");
+        assert_eq!(headers, vec![("A".to_string(), "1".to_string()), ("B".to_string(), "2".to_string())]);
+    }
+
+    /// An empty stream is `UnexpectedEof`, not an empty head.
+    #[test]
+    fn read_head_rejects_empty() {
+        let mut r = Cursor::new(Vec::new());
+        assert!(matches!(read_head(&mut r), Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+    }
+
+    /// Chunked decoding concatenates chunk payloads and swallows the
+    /// terminating chunk plus any trailers.
+    #[test]
+    fn read_chunked_decodes_body_and_trailers() {
+        let mut r = Cursor::new(b"3\r\nabc\r\n4\r\nwxyz\r\n0\r\nX-T: 1\r\n\r\n".to_vec());
+        assert_eq!(read_chunked(&mut r).unwrap(), b"abcwxyz");
+    }
+
+    /// Chunk-size lines may carry extensions; only the hex size matters.
+    #[test]
+    fn read_chunk_size_ignores_extensions() {
+        let mut r = Cursor::new(b"1a;ext=1\r\n".to_vec());
+        assert_eq!(read_chunk_size(&mut r).unwrap(), 26);
+    }
+
+    /// `drain_trailers` consumes to the blank line and leaves the rest of the
+    /// stream untouched.
+    #[test]
+    fn drain_trailers_stops_at_blank() {
+        let mut r = Cursor::new(b"X: 1\r\n\r\nrest".to_vec());
+        drain_trailers(&mut r).unwrap();
+        let mut s = String::new();
+        r.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "rest");
+    }
+
+    /// `copy_exact` moves exactly n bytes and fails short of them, so a
+    /// truncated upstream body errors instead of hanging.
+    #[test]
+    fn copy_exact_moves_n_or_fails() {
+        let mut src = Cursor::new(b"abcdef".to_vec());
+        let mut out = Vec::new();
+        copy_exact(&mut src, &mut out, 4).unwrap();
+        assert_eq!(out, b"abcd");
+        let mut short = Cursor::new(b"ab".to_vec());
+        let mut out2 = Vec::new();
+        assert!(matches!(copy_exact(&mut short, &mut out2, 5), Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+    }
+
+    /// `copy_until_eof` drains everything.
+    #[test]
+    fn copy_until_eof_drains() {
+        let mut src = Cursor::new(b"hello world".to_vec());
+        let mut out = Vec::new();
+        copy_until_eof(&mut src, &mut out).unwrap();
+        assert_eq!(out, b"hello world");
+    }
+
+    /// `copy_chunked` re-emits well-formed framing: same payloads, lowercase
+    /// hex sizes, trailers passed through verbatim.
+    #[test]
+    fn copy_chunked_reemits_framing() {
+        let mut src = Cursor::new(b"3\r\nabc\r\n4\r\nwxyz\r\n0\r\nX-T: 1\r\n\r\n".to_vec());
+        let mut out = Vec::new();
+        copy_chunked(&mut src, &mut out).unwrap();
+        assert_eq!(out, b"3\r\nabc\r\n4\r\nwxyz\r\n0\r\nX-T: 1\r\n\r\n");
+    }
+
+    /// The balanced-brace scan finds every model object, skips objects
+    /// without an id, and survives nested braces inside one.
+    #[test]
+    fn extract_models_finds_objects() {
+        let body = r#"{"object":"list","data":[{"id":"m1","object":"model"},{"id":"m2","nested":{"a":1}},{"object":"model"}]}"#;
+        let got = extract_models(body);
+        assert_eq!(got.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["m1", "m2"]);
+        assert!(extract_models(r#"{"data":[]}"#).is_empty());
+        assert!(extract_models("no data here").is_empty());
+    }
+
+    /// Id extraction returns the raw string slice; a backslash skips the next
+    /// byte so an escaped quote inside the string does not end it (engine ids
+    /// are flat strings, so escapes pass through as-is). Unterminated string:
+    /// `None`.
+    #[test]
+    fn extract_id_handles_escapes() {
+        assert_eq!(extract_id(r#"{"id":"m1"}"#).as_deref(), Some("m1"));
+        assert_eq!(extract_id(r#"{"id":"a\"b"}"#).as_deref(), Some("a\\\"b"));
+        assert_eq!(extract_id(r#"{"id":"unterminated"#), None);
+        assert_eq!(extract_id(r#"{"object":"model"}"#), None);
+    }
+
+    /// `json_escape` escapes exactly what JSON requires and passes the rest
+    /// through untouched.
+    #[test]
+    fn json_escape_escapes_required_chars() {
+        assert_eq!(json_escape("a\"b\\c\n\td\u{1}"), "a\\\"b\\\\c\\n\\td\\u0001");
+        assert_eq!(json_escape("plain-ok_1"), "plain-ok_1");
+    }
 }
