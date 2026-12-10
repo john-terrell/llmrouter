@@ -77,3 +77,9 @@ Verify:
 curl -s http://<vip>:8180/health
 curl -s -H "Authorization: Bearer <API_KEY>" http://<vip>:8180/v1/models
 ```
+
+## License
+
+Licensed under either of
+[Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.
