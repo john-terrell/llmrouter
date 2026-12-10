@@ -877,8 +877,6 @@ footer a:hover{text-decoration:underline}
   </div>
   <h2>Upstreams</h2>
   <div class="ups" id="ups"></div>
-  <h2 id="clients-h" hidden>Clients</h2>
-  <div class="ups" id="clients" hidden></div>
   <footer>
     <span>auto-refresh 2 s · updated <span id="updated">–</span></span>
     <span>·</span>
@@ -934,13 +932,6 @@ function render(d){
       <div class="meta"><span>req <b>${u.requests}</b></span><span>err <b>${u.errors}</b></span><span>probe <b>${probe}</b></span></div>
     </div>`;
   }).join('');
-  const known=(d.clients||[]).some(c=>c.name!=='unknown');
-  $('clients-h').hidden=!known;
-  $('clients').hidden=!known;
-  $('clients').innerHTML=(d.clients||[]).map(c=>`<div class="up">
-    <div class="up-head"><span class="host">${esc(c.name)}</span><span class="tag">${c.inflight} active</span></div>
-    <div class="meta"><span>req <b>${c.requests}</b></span><span>err <b>${c.errors}</b></span>${(c.upstreams||[]).map(u=>`<span>${esc(u.host)}:${u.port} <b>${u.inflight}</b>/${u.requests}</span>`).join('')}</div>
-  </div>`).join('');
   $('updated').textContent=new Date().toLocaleTimeString();
 }
 async function tick(){
