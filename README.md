@@ -31,14 +31,14 @@ addresses, API key, listen port) comes from the environment.
   verbatim. The router adds no routes and translates nothing between API
   shapes; clients must use base URLs ending in `/v1`.
 - **Auth:** every request except `/health`, `/`, `/api/stats`, and
-  `/favicon.ico` needs `Authorization: Bearer <STRATA_API_KEY>`; the same
+  `/favicon.ico` needs `Authorization: Bearer <ROUTER_API_KEY>`; the same
   key is used toward the upstreams.
 
 ## Configuration (env)
 
 | Var | Meaning |
 |---|---|
-| `STRATA_API_KEY` | required; client key AND upstream key |
+| `ROUTER_API_KEY` | required; client key AND upstream key |
 | `ROUTER_UPSTREAMS` | comma-separated base URLs, e.g. `http://engine-a:8080,http://engine-b:8080`; optional `?slots=N` per entry sets the capacity shown on the dashboard |
 | `ROUTER_PORT` | listen port (default 8180) |
 
