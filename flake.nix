@@ -1,5 +1,5 @@
 {
-  description = "Least-busy OpenAI-compatible router for the homelab Strata fleet";
+  description = "Least-busy OpenAI-compatible router for a fleet of inference engines";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05";
