@@ -28,7 +28,10 @@
 //!   ROUTER_UPSTREAMS  comma-separated base URLs, e.g.
 //!                     http://engine-a:8080,http://engine-b:8080
 //!   ROUTER_PORT       listen port (default 8180)
+//!   ROUTER_CLIENT_HEADER  header a client may send to name its project
+//!                     (default X-Client-Project; absent = "unknown")
 
+use std::collections::HashMap;
 use std::env;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -53,6 +56,10 @@ struct Upstream {
     host: String,
     port: u16,
     slots: Option<usize>, // configured capacity, if any (ROUTER_UPSTREAMS ?slots=N)
+    /// Per-slot occupancy, index = slot number - 1; `Some((project,
+    /// started))` while a routed request holds the slot. Empty when no
+    /// capacity is configured, in which case no slot is ever claimed.
+    slot_holds: Vec<Option<(String, Instant)>>,
     inflight: usize,
     healthy: bool,
     probe_fails: usize,    // consecutive failed probes; demote only after two
@@ -69,6 +76,73 @@ struct Stats {
     retried_total: u64,  // requests that failed over to another upstream
     errors_total: u64,   // requests that ended in an error response
     upstreams: Vec<Upstream>,
+    /// Per-client attribution, keyed by the project label from
+    /// ROUTER_CLIENT_HEADER ("unknown" when a client sends nothing).
+    clients: HashMap<String, ClientStats>,
+}
+
+/// One client project's counters since router start.
+#[derive(Default)]
+struct ClientStats {
+    requests: u64,
+    errors: u64,
+    inflight: usize,
+    /// Per-upstream breakdown, keyed by upstream index.
+    by_upstream: HashMap<usize, ClientUpstream>,
+}
+
+/// One client project's counters against one upstream.
+#[derive(Default)]
+struct ClientUpstream {
+    requests: u64,
+    errors: u64,
+    inflight: usize,
+}
+
+impl Stats {
+    /// Bookkeeping for one routed attempt: upstream and per-client counters
+    /// plus the slot claim. Returns the claimed slot index, or `None` when
+    /// the upstream has no configured capacity or every slot is held - the
+    /// request still proxies, capacity is advisory, not an admission gate.
+    fn begin_attempt(&mut self, i: usize, client: &str) -> Option<usize> {
+        let u = &mut self.upstreams[i];
+        u.inflight += 1;
+        u.requests += 1;
+        let slot = u.slot_holds.iter().position(|h| h.is_none()).map(|idx| {
+            u.slot_holds[idx] = Some((client.to_string(), Instant::now()));
+            idx
+        });
+        let c = self.clients.entry(client.to_string()).or_default();
+        c.inflight += 1;
+        let cu = c.by_upstream.entry(i).or_default();
+        cu.requests += 1;
+        cu.inflight += 1;
+        slot
+    }
+
+    /// Release the attempt's slot and decrement its counters; `failed` adds
+    /// the error to the upstream and client tallies.
+    fn end_attempt(&mut self, i: usize, client: &str, slot: Option<usize>, failed: bool) {
+        self.upstreams[i].inflight -= 1;
+        if failed {
+            self.upstreams[i].errors += 1;
+        }
+        if let Some(s) = slot {
+            self.upstreams[i].slot_holds[s] = None;
+        }
+        if let Some(c) = self.clients.get_mut(client) {
+            c.inflight -= 1;
+            if failed {
+                c.errors += 1;
+            }
+            if let Some(cu) = c.by_upstream.get_mut(&i) {
+                cu.inflight -= 1;
+                if failed {
+                    cu.errors += 1;
+                }
+            }
+        }
+    }
 }
 
 /// Handle to the shared state, cloned into every connection thread and the
@@ -83,6 +157,7 @@ fn main() {
         .map(|v| v.parse().expect("ROUTER_PORT must be a number"))
         .unwrap_or(8180);
     let upstreams = parse_upstreams(&env::var("ROUTER_UPSTREAMS").expect("ROUTER_UPSTREAMS is required"));
+    let client_header = env::var("ROUTER_CLIENT_HEADER").unwrap_or_else(|_| "X-Client-Project".to_string());
     if upstreams.is_empty() {
         panic!("ROUTER_UPSTREAMS parsed to zero entries");
     }
@@ -92,6 +167,7 @@ fn main() {
         retried_total: 0,
         errors_total: 0,
         upstreams,
+        clients: HashMap::new(),
     }));
 
     let probe_shared = Arc::clone(&shared);
@@ -135,8 +211,9 @@ fn main() {
             Ok(stream) => {
                 let shared = Arc::clone(&shared);
                 let api_key = api_key.clone();
+                let client_header = client_header.clone();
                 thread::spawn(move || {
-                    if let Err(err) = handle(stream, shared, api_key) {
+                    if let Err(err) = handle(stream, shared, api_key, client_header) {
                         eprintln!("connection ended: {err}");
                     }
                 });
@@ -164,10 +241,12 @@ fn parse_upstreams(raw: &str) -> Vec<Upstream> {
                 Some((h, p)) => (h.to_string(), p.parse().expect("bad upstream port")),
                 None => (authority.to_string(), 80),
             };
+            let slots = query.and_then(parse_slots);
             Upstream {
                 host,
                 port,
-                slots: query.and_then(parse_slots),
+                slots,
+                slot_holds: vec![None; slots.unwrap_or(0)],
                 inflight: 0,
                 healthy: true,
                 probe_fails: 0,
@@ -200,7 +279,7 @@ fn parse_slots(query: &str) -> Option<usize> {
 /// unauthenticated ops routes, require the Bearer key for everything else,
 /// and proxy the rest. Returns only on I/O error; protocol errors are
 /// answered with a status, not propagated.
-fn handle(mut stream: TcpStream, shared: Shared, api_key: String) -> io::Result<()> {
+fn handle(mut stream: TcpStream, shared: Shared, api_key: String, client_header: String) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(60)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -238,7 +317,8 @@ fn handle(mut stream: TcpStream, shared: Shared, api_key: String) -> io::Result<
         return models_reply(&mut stream, &shared, &api_key);
     }
     let content_type = header(&headers, "content-type");
-    proxy(&mut stream, &shared, &api_key, &method, &path, content_type.as_deref(), body)
+    let client = client_label(&headers, &client_header);
+    proxy(&mut stream, &shared, &api_key, &client, &method, &path, content_type.as_deref(), body)
 }
 
 /// `GET /health`: liveness for keepalived track scripts and humans. 200 while
@@ -305,12 +385,17 @@ fn proxy(
     stream: &mut TcpStream,
     shared: &Shared,
     api_key: &str,
+    client: &str,
     method: &str,
     path: &str,
     content_type: Option<&str>,
     body: Vec<u8>,
 ) -> io::Result<()> {
-    shared.lock().unwrap().requests_total += 1;
+    {
+        let mut st = shared.lock().unwrap();
+        st.requests_total += 1;
+        st.clients.entry(client.to_string()).or_default().requests += 1;
+    }
     let order: Vec<usize> = {
         let st = shared.lock().unwrap();
         let mut idx: Vec<usize> = (0..st.upstreams.len()).filter(|i| st.upstreams[*i].healthy).collect();
@@ -323,18 +408,16 @@ fn proxy(
             let st = shared.lock().unwrap();
             (st.upstreams[i].host.clone(), st.upstreams[i].port)
         };
-        {
+        let slot = {
             let mut st = shared.lock().unwrap();
-            st.upstreams[i].inflight += 1;
-            st.upstreams[i].requests += 1;
-        }
+            st.begin_attempt(i, client)
+        };
         let outcome = proxy_one(stream, &host, port, api_key, method, path, content_type, &body);
         let mut st = shared.lock().unwrap();
-        st.upstreams[i].inflight -= 1;
+        st.end_attempt(i, client, slot, outcome.is_err());
         match outcome {
             Ok(()) => return Ok(()),
             Err(ProxyFail::Pre) => {
-                st.upstreams[i].errors += 1;
                 st.upstreams[i].healthy = false;
                 if attempt + 1 < order.len() {
                     st.retried_total += 1;
@@ -342,7 +425,6 @@ fn proxy(
                 continue;
             }
             Err(ProxyFail::Post) => {
-                st.upstreams[i].errors += 1;
                 st.upstreams[i].healthy = false;
                 st.errors_total += 1;
                 return Ok(()); // client already got a truncated stream; nothing better to do
@@ -457,6 +539,14 @@ fn read_head<R: BufRead>(reader: &mut R) -> io::Result<(String, Vec<(String, Str
 /// Case-insensitive header lookup by name.
 fn header(headers: &[(String, String)], name: &str) -> Option<String> {
     headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
+}
+
+/// Normalize a client-declared project label: control characters stripped,
+/// trimmed, capped at 64 chars; absent or empty means "unknown".
+fn client_label(headers: &[(String, String)], header_name: &str) -> String {
+    let raw = header(headers, header_name).unwrap_or_default();
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(64).collect();
+    if cleaned.is_empty() { "unknown".to_string() } else { cleaned }
 }
 
 /// Minimal GET used by the health poller and the /v1/models aggregation:
@@ -757,6 +847,12 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.07em;color:var(--mute
 .bar i.bad{background:var(--err)}
 .slots{display:flex;justify-content:space-between;gap:10px;color:var(--muted);font-size:12.5px;
   margin-top:7px;font-variant-numeric:tabular-nums}
+.slotlist{margin-top:10px;border-top:1px solid var(--border);padding-top:9px;display:flex;flex-direction:column;gap:4px}
+.slotrow{display:flex;align-items:center;gap:8px;font-size:12.5px;font-variant-numeric:tabular-nums}
+.slotrow .no{color:var(--muted);width:44px;flex:none}
+.slotrow .who{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.slotrow .age{margin-left:auto;color:var(--muted)}
+.slotrow.free .who{color:var(--muted)}
 .meta{display:flex;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:12.5px;margin-top:13px;
   border-top:1px solid var(--border);padding-top:11px;font-variant-numeric:tabular-nums}
 .meta b{color:var(--fg);font-weight:550}
@@ -798,6 +894,17 @@ function fmtUptime(s){
   if(s<86400)return Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m';
   return Math.floor(s/86400)+'d '+Math.floor(s%86400/3600)+'h';
 }
+function slotList(u){
+  if(u.slots==null)return '';
+  const holds=u.slot_holds||[];
+  if(!holds.length)return '';
+  let out='<div class="slotlist">';
+  for(let n=1;n<=u.slots;n++){
+    const h=holds.find(h=>h.slot===n);
+    out+=`<div class="slotrow ${h?'':'free'}"><span class="no">slot ${n}</span><span class="who">${h?esc(h.project):'free'}</span>${h?`<span class="age">${fmtUptime(h.seconds)}</span>`:''}</div>`;
+  }
+  return out+'</div>';
+}
 function render(d){
   $('uptime').textContent=fmtUptime(d.uptime_s);
   $('c-requests').textContent=d.requests_total.toLocaleString();
@@ -821,6 +928,7 @@ function render(d){
         ?`<div class="bar"><i class="${barCls}" style="width:${pct}%"></i></div>
           <div class="slots"><span>${u.inflight} / ${u.slots} slots</span><span>${Math.max(0,u.slots-u.inflight)} free</span></div>`
         :`<div class="slots"><span>capacity not configured</span><span></span></div>`}
+      ${slotList(u)}
       <div class="meta"><span>req <b>${u.requests}</b></span><span>err <b>${u.errors}</b></span><span>probe <b>${probe}</b></span></div>
     </div>`;
   }).join('');
@@ -850,7 +958,8 @@ fn favicon_reply(stream: &mut TcpStream) -> io::Result<()> {
 }
 
 /// `GET /api/stats`: the dashboard's JSON source - router totals plus one
-/// object per upstream (health, inflight, slots, counters, last probe).
+/// object per upstream (health, inflight, slots, slot holds, counters, last
+/// probe) plus one object per client project.
 /// Built by hand with `json_escape`; the dashboard polls this every 2 s.
 fn stats_reply(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
     let body = {
@@ -858,7 +967,7 @@ fn stats_reply(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
         let inflight_total: usize = st.upstreams.iter().map(|u| u.inflight).sum();
         let upstreams: Vec<String> = st.upstreams.iter().map(|u| {
             format!(
-                r#"{{"host":"{}","port":{},"healthy":{},"inflight":{},"slots":{},"requests":{},"errors":{},"probe_fails":{},"last_probe_ok":{},"last_probe_ms":{}}}"#,
+                r#"{{"host":"{}","port":{},"healthy":{},"inflight":{},"slots":{},"requests":{},"errors":{},"probe_fails":{},"last_probe_ok":{},"last_probe_ms":{},"slot_holds":[{}]}}"#,
                 json_escape(&u.host),
                 u.port,
                 u.healthy,
@@ -868,17 +977,33 @@ fn stats_reply(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
                 u.errors,
                 u.probe_fails,
                 u.last_probe_ok,
-                match u.last_probe_ms { Some(ms) => ms.to_string(), None => "null".to_string() }
+                match u.last_probe_ms { Some(ms) => ms.to_string(), None => "null".to_string() },
+                u.slot_holds.iter().enumerate().filter_map(|(i, h)| h.as_ref().map(|(p, t)| {
+                    format!(r#"{{"slot":{},"project":"{}","seconds":{}}}"#, i + 1, json_escape(p), t.elapsed().as_secs())
+                })).collect::<Vec<_>>().join(",")
             )
         }).collect();
+        let mut clients: Vec<(&String, &ClientStats)> = st.clients.iter().collect();
+        clients.sort_by(|a, b| b.1.inflight.cmp(&a.1.inflight).then(b.1.requests.cmp(&a.1.requests)));
+        let clients: Vec<String> = clients.into_iter().map(|(name, c)| {
+            let mut ups: Vec<(&usize, &ClientUpstream)> = c.by_upstream.iter().collect();
+            ups.sort_by_key(|(i, _)| *i);
+            let ups: Vec<String> = ups.into_iter().map(|(i, cu)| {
+                format!(r#"{{"host":"{}","port":{},"requests":{},"errors":{},"inflight":{}}}"#,
+                    json_escape(&st.upstreams[*i].host), st.upstreams[*i].port, cu.requests, cu.errors, cu.inflight)
+            }).collect();
+            format!(r#"{{"name":"{}","requests":{},"errors":{},"inflight":{},"upstreams":[{}]}}"#,
+                json_escape(name), c.requests, c.errors, c.inflight, ups.join(","))
+        }).collect();
         format!(
-            r#"{{"uptime_s":{},"requests_total":{},"retried_total":{},"errors_total":{},"inflight_total":{},"upstreams":[{}]}}"#,
+            r#"{{"uptime_s":{},"requests_total":{},"retried_total":{},"errors_total":{},"inflight_total":{},"upstreams":[{}],"clients":[{}]}}"#,
             st.started.elapsed().as_secs(),
             st.requests_total,
             st.retried_total,
             st.errors_total,
             inflight_total,
-            upstreams.join(",")
+            upstreams.join(","),
+            clients.join(",")
         )
     };
     reply(stream, 200, "application/json", &body)
@@ -1060,5 +1185,58 @@ mod tests {
     fn json_escape_escapes_required_chars() {
         assert_eq!(json_escape("a\"b\\c\n\td\u{1}"), "a\\\"b\\\\c\\n\\td\\u0001");
         assert_eq!(json_escape("plain-ok_1"), "plain-ok_1");
+    }
+
+    /// `client_label`: missing or empty header is "unknown"; values are
+    /// trimmed, control characters stripped, and long labels capped at 64.
+    #[test]
+    fn client_label_normalizes() {
+        let h = vec![("X-Client-Project".to_string(), "  llmrouter\t".to_string())];
+        assert_eq!(client_label(&h, "x-client-project"), "llmrouter");
+        assert_eq!(client_label(&[], "x-client-project"), "unknown");
+        let blank = vec![("X-Client-Project".to_string(), "   ".to_string())];
+        assert_eq!(client_label(&blank, "x-client-project"), "unknown");
+        let long = vec![("X-Client-Project".to_string(), "a".repeat(100))];
+        assert_eq!(client_label(&long, "x-client-project").len(), 64);
+        let ctrl = vec![("X-Client-Project".to_string(), "pro\u{7}ject".to_string())];
+        assert_eq!(client_label(&ctrl, "x-client-project"), "project");
+    }
+
+    /// Slot claims hand out the lowest free slot, refuse when none is free or
+    /// no capacity is configured, and a released slot is reused by the next
+    /// claim.
+    #[test]
+    fn slot_claims_are_lowest_free_and_released() {
+        let mut st = Stats {
+            started: Instant::now(), requests_total: 0, retried_total: 0, errors_total: 0,
+            upstreams: parse_upstreams("http://a:1?slots=2,http://b:2"), clients: HashMap::new(),
+        };
+        assert_eq!(st.begin_attempt(0, "p1"), Some(0));
+        assert_eq!(st.begin_attempt(0, "p2"), Some(1));
+        assert_eq!(st.begin_attempt(0, "p3"), None); // capacity full: still proxied
+        assert_eq!(st.begin_attempt(1, "p1"), None); // no capacity configured: no slot claim
+        st.end_attempt(0, "p1", Some(0), false);
+        assert_eq!(st.begin_attempt(0, "p3"), Some(0)); // released slot reused
+        st.end_attempt(0, "p2", Some(1), true);
+        st.end_attempt(0, "p3", Some(0), false);
+        st.end_attempt(1, "p1", None, false);
+        assert!(st.upstreams[0].slot_holds.iter().all(|h| h.is_none()));
+    }
+
+    /// Per-client counters track requests, inflight, and errors, including
+    /// the per-upstream breakdown; end_attempt releases inflight exactly once.
+    #[test]
+    fn client_counters_track_attempts() {
+        let mut st = Stats {
+            started: Instant::now(), requests_total: 0, retried_total: 0, errors_total: 0,
+            upstreams: parse_upstreams("http://a:1?slots=2"), clients: HashMap::new(),
+        };
+        st.clients.entry("p1".to_string()).or_default().requests += 1;
+        let slot = st.begin_attempt(0, "p1");
+        assert_eq!((st.clients["p1"].inflight, st.clients["p1"].by_upstream[&0].requests), (1, 1));
+        st.end_attempt(0, "p1", slot, true);
+        let c = &st.clients["p1"];
+        assert_eq!((c.inflight, c.errors, c.by_upstream[&0].inflight, c.by_upstream[&0].errors), (0, 1, 0, 1));
+        assert!(st.upstreams[0].slot_holds[0].is_none());
     }
 }

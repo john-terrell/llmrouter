@@ -30,6 +30,12 @@ addresses, API key, listen port) comes from the environment.
   `GET /v1/models` (aggregated across upstreams), everything else proxied
   verbatim. The router adds no routes and translates nothing between API
   shapes; clients must use base URLs ending in `/v1`.
+- **Client attribution:** a request may carry a project label in a header
+  (default `X-Client-Project`, name set by `ROUTER_CLIENT_HEADER`). The router
+  tracks requests, errors, and active streams per project and per upstream,
+  and shows which project holds which slot on each upstream card. Requests
+  without the label are grouped under `unknown`. Attribution is informational
+  only: it never gates, routes, or modifies a request.
 - **Auth:** every request except `/health`, `/`, `/api/stats`, and
   `/favicon.ico` needs `Authorization: Bearer <ROUTER_API_KEY>`; the same
   key is used toward the upstreams.
@@ -41,6 +47,7 @@ addresses, API key, listen port) comes from the environment.
 | `ROUTER_API_KEY` | required; client key AND upstream key |
 | `ROUTER_UPSTREAMS` | comma-separated base URLs, e.g. `http://engine-a:8080,http://engine-b:8080`; optional `?slots=N` per entry sets the capacity shown on the dashboard |
 | `ROUTER_PORT` | listen port (default 8180) |
+| `ROUTER_CLIENT_HEADER` | header name a client may send to label its project (default `X-Client-Project`); requests without it count as `unknown` |
 
 ## Dashboard
 
@@ -48,8 +55,11 @@ addresses, API key, listen port) comes from the environment.
 aware, auto-refreshes every 2 s): router totals — requests, active streams,
 failovers, errors, uptime — and one card per upstream: health, current
 streams, slots used vs free (optional `?slots=N` per upstream), request/error
-counters, and last probe state. `GET /api/stats` returns the same data as
-JSON. Like `/health`, both are unauthenticated.
+counters, and last probe state. When any stream on an upstream reports a
+project, that card also lists slot-by-slot occupancy (project and hold age);
+a Clients section lists per-project totals with per-upstream breakdowns and
+stays hidden while no client reports a project. `GET /api/stats` returns the
+same data as JSON. Like `/health`, both are unauthenticated.
 
 ## Build & run
 
