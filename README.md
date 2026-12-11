@@ -33,9 +33,12 @@ addresses, API key, listen port) comes from the environment.
 - **Client attribution:** a request may carry a project label in a header
   (default `X-Client-Project`, name set by `ROUTER_CLIENT_HEADER`). The router
   tracks requests, errors, and active streams per project and per upstream,
-  and shows which project holds which slot on each upstream card. Requests
-  without the label are grouped under `unknown`. Attribution is informational
-  only: it never gates, routes, or modifies a request.
+  and shows which project holds which slot on each upstream card. Without the
+  label the router falls back to the `User-Agent`: aliases from
+  `ROUTER_UA_LABELS` first, then built-in agent markers (`HermesAgent/`), then
+  the SDK/runtime family the UA names (`openai-python`, `node`); requests
+  whose UA identifies nothing are grouped under `unknown`. Attribution is
+  informational only: it never gates, routes, or modifies a request.
 - **Auth:** every request except `/health`, `/`, `/api/stats`, and
   `/favicon.ico` needs `Authorization: Bearer <ROUTER_API_KEY>`; the same
   key is used toward the upstreams.
@@ -48,6 +51,7 @@ addresses, API key, listen port) comes from the environment.
 | `ROUTER_UPSTREAMS` | comma-separated base URLs, e.g. `http://engine-a:8080,http://engine-b:8080`; optional `?slots=N` per entry sets the capacity shown on the dashboard |
 | `ROUTER_PORT` | listen port (default 8180) |
 | `ROUTER_CLIENT_HEADER` | header name a client may send to label its project (default `X-Client-Project`); requests without it count as `unknown` |
+| `ROUTER_UA_LABELS` | optional comma-separated `pattern=label` aliases matched against the `User-Agent` when the project header is absent, e.g. `openai/python=hermes,node=pi`; overrides the built-in family labels |
 
 ## Dashboard
 
