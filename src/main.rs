@@ -29,7 +29,10 @@
 //!                     http://engine-a:8080,http://engine-b:8080
 //!   ROUTER_PORT       listen port (default 8180)
 //!   ROUTER_CLIENT_HEADER  header a client may send to name its project
-//!                     (default X-Client-Project; absent = "unknown")
+//!                     (default X-Client-Project)
+//!   ROUTER_UA_LABELS   comma-separated pattern=label aliases applied to the
+//!                     User-Agent when the project header is absent, e.g.
+//!                     openai/python=hermes,node=pi
 
 use std::collections::HashMap;
 use std::env;
@@ -77,7 +80,8 @@ struct Stats {
     errors_total: u64,   // requests that ended in an error response
     upstreams: Vec<Upstream>,
     /// Per-client attribution, keyed by the project label from
-    /// ROUTER_CLIENT_HEADER ("unknown" when a client sends nothing).
+    /// ROUTER_CLIENT_HEADER; without it the User-Agent fallback label (see
+    /// client_label), or "unknown" when the UA identifies nothing.
     clients: HashMap<String, ClientStats>,
 }
 
@@ -158,6 +162,7 @@ fn main() {
         .unwrap_or(8180);
     let upstreams = parse_upstreams(&env::var("ROUTER_UPSTREAMS").expect("ROUTER_UPSTREAMS is required"));
     let client_header = env::var("ROUTER_CLIENT_HEADER").unwrap_or_else(|_| "X-Client-Project".to_string());
+    let ua_labels = parse_ua_labels(&env::var("ROUTER_UA_LABELS").unwrap_or_default());
     if upstreams.is_empty() {
         panic!("ROUTER_UPSTREAMS parsed to zero entries");
     }
@@ -212,8 +217,9 @@ fn main() {
                 let shared = Arc::clone(&shared);
                 let api_key = api_key.clone();
                 let client_header = client_header.clone();
+                let ua_labels = ua_labels.clone();
                 thread::spawn(move || {
-                    if let Err(err) = handle(stream, shared, api_key, client_header) {
+                    if let Err(err) = handle(stream, shared, api_key, client_header, ua_labels) {
                         eprintln!("connection ended: {err}");
                     }
                 });
@@ -279,7 +285,7 @@ fn parse_slots(query: &str) -> Option<usize> {
 /// unauthenticated ops routes, require the Bearer key for everything else,
 /// and proxy the rest. Returns only on I/O error; protocol errors are
 /// answered with a status, not propagated.
-fn handle(mut stream: TcpStream, shared: Shared, api_key: String, client_header: String) -> io::Result<()> {
+fn handle(mut stream: TcpStream, shared: Shared, api_key: String, client_header: String, ua_labels: Vec<(String, String)>) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(60)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -317,7 +323,7 @@ fn handle(mut stream: TcpStream, shared: Shared, api_key: String, client_header:
         return models_reply(&mut stream, &shared, &api_key);
     }
     let content_type = header(&headers, "content-type");
-    let client = client_label(&headers, &client_header);
+    let client = client_label(&headers, &client_header, &ua_labels);
     proxy(&mut stream, &shared, &api_key, &client, &method, &path, content_type.as_deref(), body)
 }
 
@@ -541,12 +547,55 @@ fn header(headers: &[(String, String)], name: &str) -> Option<String> {
     headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
 }
 
-/// Normalize a client-declared project label: control characters stripped,
-/// trimmed, capped at 64 chars; absent or empty means "unknown".
-fn client_label(headers: &[(String, String)], header_name: &str) -> String {
-    let raw = header(headers, header_name).unwrap_or_default();
-    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(64).collect();
-    if cleaned.is_empty() { "unknown".to_string() } else { cleaned }
+/// Normalize a client-declared label: control characters stripped, trimmed,
+/// capped at 64 chars; empty means "nothing declared".
+fn clean_label(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(64).collect()
+}
+
+/// Attribution chain for a proxied request: the project header wins; otherwise
+/// the User-Agent identifies the client - aliases from ROUTER_UA_LABELS first,
+/// then built-in agent markers, then the SDK/runtime family the UA names;
+/// otherwise "unknown".
+fn client_label(headers: &[(String, String)], header_name: &str, ua_labels: &[(String, String)]) -> String {
+    let cleaned = clean_label(&header(headers, header_name).unwrap_or_default());
+    if !cleaned.is_empty() {
+        return cleaned;
+    }
+    let ua = header(headers, "user-agent").unwrap_or_default().to_lowercase();
+    for (pattern, label) in ua_labels {
+        if ua.contains(pattern) {
+            return label.clone();
+        }
+    }
+    if ua.contains("hermesagent/") || ua.contains("hermes-agent/") {
+        return "hermes".to_string();
+    }
+    if ua.contains("openai/python/") {
+        return "openai-python".to_string();
+    }
+    if ua == "node" || ua.starts_with("node/") {
+        return "node".to_string();
+    }
+    "unknown".to_string()
+}
+
+/// Parse `ROUTER_UA_LABELS`: comma-separated `pattern=label` pairs matched
+/// case-insensitively against the lowercased User-Agent. Malformed or empty
+/// entries are dropped.
+fn parse_ua_labels(spec: &str) -> Vec<(String, String)> {
+    spec.split(',')
+        .filter_map(|entry| {
+            let (pattern, label) = entry.split_once('=')?;
+            let pattern = pattern.trim().to_lowercase();
+            let label = clean_label(label);
+            if pattern.is_empty() || label.is_empty() {
+                None
+            } else {
+                Some((pattern, label))
+            }
+        })
+        .collect()
 }
 
 /// Minimal GET used by the health poller and the /v1/models aggregation:
@@ -1187,19 +1236,52 @@ mod tests {
         assert_eq!(json_escape("plain-ok_1"), "plain-ok_1");
     }
 
-    /// `client_label`: missing or empty header is "unknown"; values are
-    /// trimmed, control characters stripped, and long labels capped at 64.
+    /// `client_label`: header values are trimmed, control characters stripped,
+    /// long labels capped at 64; missing or empty header falls through to the UA.
     #[test]
     fn client_label_normalizes() {
         let h = vec![("X-Client-Project".to_string(), "  llmrouter\t".to_string())];
-        assert_eq!(client_label(&h, "x-client-project"), "llmrouter");
-        assert_eq!(client_label(&[], "x-client-project"), "unknown");
+        assert_eq!(client_label(&h, "x-client-project", &[]), "llmrouter");
+        assert_eq!(client_label(&[], "x-client-project", &[]), "unknown");
         let blank = vec![("X-Client-Project".to_string(), "   ".to_string())];
-        assert_eq!(client_label(&blank, "x-client-project"), "unknown");
+        assert_eq!(client_label(&blank, "x-client-project", &[]), "unknown");
         let long = vec![("X-Client-Project".to_string(), "a".repeat(100))];
-        assert_eq!(client_label(&long, "x-client-project").len(), 64);
+        assert_eq!(client_label(&long, "x-client-project", &[]).len(), 64);
         let ctrl = vec![("X-Client-Project".to_string(), "pro\u{7}ject".to_string())];
-        assert_eq!(client_label(&ctrl, "x-client-project"), "project");
+        assert_eq!(client_label(&ctrl, "x-client-project", &[]), "project");
+    }
+
+    /// Without the project header the User-Agent chain applies: the header
+    /// still wins when present; aliases from config override the built-in
+    /// family labels; an unidentifiable UA is "unknown".
+    #[test]
+    fn client_label_falls_back_to_user_agent() {
+        let ua = |v: &str| vec![("User-Agent".to_string(), v.to_string())];
+        let both = vec![
+            ("X-Client-Project".to_string(), "omp".to_string()),
+            ("User-Agent".to_string(), "node".to_string()),
+        ];
+        assert_eq!(client_label(&both, "x-client-project", &[]), "omp");
+        assert_eq!(client_label(&ua("HermesAgent/0.9.1"), "x-client-project", &[]), "hermes");
+        assert_eq!(client_label(&ua("OpenAI/Python/2.11.0"), "x-client-project", &[]), "openai-python");
+        assert_eq!(client_label(&ua("node"), "x-client-project", &[]), "node");
+        assert_eq!(client_label(&ua("curl/8.7.1"), "x-client-project", &[]), "unknown");
+        let aliases = parse_ua_labels("openai/python=hermes,node=pi");
+        assert_eq!(client_label(&ua("OpenAI/Python/2.11.0"), "x-client-project", &aliases), "hermes");
+        assert_eq!(client_label(&ua("node"), "x-client-project", &aliases), "pi");
+    }
+
+    /// `parse_ua_labels` drops malformed entries and lowercases patterns.
+    #[test]
+    fn parse_ua_labels_drops_malformed() {
+        let labels = parse_ua_labels(" OpenAI/Python = Hermes , =x, broken, node=pi ");
+        assert_eq!(
+            labels,
+            vec![
+                ("openai/python".to_string(), "Hermes".to_string()),
+                ("node".to_string(), "pi".to_string()),
+            ]
+        );
     }
 
     /// Slot claims hand out the lowest free slot, refuse when none is free or
