@@ -52,6 +52,7 @@ addresses, API key, listen port) comes from the environment.
 | `ROUTER_PORT` | listen port (default 8180) |
 | `ROUTER_CLIENT_HEADER` | header name a client may send to label its project (default `X-Client-Project`); requests without it count as `unknown` |
 | `ROUTER_UA_LABELS` | optional comma-separated `pattern=label` aliases matched against the `User-Agent` when the project header is absent, e.g. `openai/python=hermes,node=pi`; overrides the built-in family labels |
+| `ROUTER_VIP` | optional floating VIP address; when set, the dashboard header shows whether this host holds it (active node) or not (standby). The router must share the host network namespace to see the address |
 
 ## Dashboard
 
@@ -62,8 +63,10 @@ streams, slots used vs free (optional `?slots=N` per upstream), request/error
 counters, and last probe state. When any stream on an upstream reports a
 project, that card also lists slot-by-slot occupancy (project and hold age);
 a Clients section lists per-project totals with per-upstream breakdowns and
-stays hidden while no client reports a project. `GET /api/stats` returns the
-same data as JSON. Like `/health`, both are unauthenticated.
+stays hidden while no client reports a project. When `ROUTER_VIP` is set,
+the header also shows whether this host holds the VIP (active node) or not
+(standby). `GET /api/stats` returns the same data as JSON. Like `/health`,
+both are unauthenticated.
 
 ## Build & run
 

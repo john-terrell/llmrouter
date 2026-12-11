@@ -33,11 +33,13 @@
 //!   ROUTER_UA_LABELS   comma-separated pattern=label aliases applied to the
 //!                     User-Agent when the project header is absent, e.g.
 //!                     openai/python=hermes,node=pi
+//!   ROUTER_VIP       optional floating VIP address; when set, the dashboard
+//!                     shows whether THIS host holds it (active-node badge)
 
 use std::collections::HashMap;
 use std::env;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -163,6 +165,12 @@ fn main() {
     let upstreams = parse_upstreams(&env::var("ROUTER_UPSTREAMS").expect("ROUTER_UPSTREAMS is required"));
     let client_header = env::var("ROUTER_CLIENT_HEADER").unwrap_or_else(|_| "X-Client-Project".to_string());
     let ua_labels = parse_ua_labels(&env::var("ROUTER_UA_LABELS").unwrap_or_default());
+    // Optional floating VIP for the dashboard's active-node badge. A bad
+    // address is a config error: fail fast like the other env parsing.
+    let vip: Option<Ipv4Addr> = match env::var("ROUTER_VIP") {
+        Ok(v) => Some(v.parse::<Ipv4Addr>().unwrap_or_else(|e| panic!("ROUTER_VIP must be an IPv4 address: {}", e))),
+        Err(_) => None,
+    };
     if upstreams.is_empty() {
         panic!("ROUTER_UPSTREAMS parsed to zero entries");
     }
@@ -219,7 +227,7 @@ fn main() {
                 let client_header = client_header.clone();
                 let ua_labels = ua_labels.clone();
                 thread::spawn(move || {
-                    if let Err(err) = handle(stream, shared, api_key, client_header, ua_labels) {
+                    if let Err(err) = handle(stream, shared, api_key, client_header, ua_labels, vip) {
                         eprintln!("connection ended: {err}");
                     }
                 });
@@ -285,7 +293,7 @@ fn parse_slots(query: &str) -> Option<usize> {
 /// unauthenticated ops routes, require the Bearer key for everything else,
 /// and proxy the rest. Returns only on I/O error; protocol errors are
 /// answered with a status, not propagated.
-fn handle(mut stream: TcpStream, shared: Shared, api_key: String, client_header: String, ua_labels: Vec<(String, String)>) -> io::Result<()> {
+fn handle(mut stream: TcpStream, shared: Shared, api_key: String, client_header: String, ua_labels: Vec<(String, String)>, vip: Option<Ipv4Addr>) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(60)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -308,7 +316,7 @@ fn handle(mut stream: TcpStream, shared: Shared, api_key: String, client_header:
         match pure_path.as_str() {
             "/health" => return health_reply(&mut stream, &shared),
             "/" => return dashboard_reply(&mut stream),
-            "/api/stats" => return stats_reply(&mut stream, &shared),
+            "/api/stats" => return stats_reply(&mut stream, &shared, vip),
             "/favicon.ico" => return favicon_reply(&mut stream),
             _ => {}
         }
@@ -870,6 +878,7 @@ h1 .dim{color:var(--muted);font-weight:400}
 .dot.ok{background:var(--ok);box-shadow:0 0 7px var(--ok)}
 .dot.warn{background:var(--warn);box-shadow:0 0 7px var(--warn)}
 .dot.bad{background:var(--err);box-shadow:0 0 7px var(--err)}
+.dot.idle{background:var(--muted)}
 .sub{color:var(--muted);font-size:13px;margin:4px 0 22px}
 #stale{background:color-mix(in srgb,var(--warn) 14%,transparent);
   border:1px solid color-mix(in srgb,var(--warn) 45%,transparent);
@@ -915,6 +924,7 @@ footer a:hover{text-decoration:underline}
   <header>
     <h1>llmrouter <span class="dim">/ stats</span></h1>
     <div class="pill"><span class="dot ok" id="pill-dot"></span><span id="pill-text">connecting…</span></div>
+    <div class="pill" id="vip-pill" hidden title="this host's hold on the floating VIP"><span class="dot idle" id="vip-dot"></span><span id="vip-text">–</span></div>
   </header>
   <p class="sub">least-busy OpenAI-compatible router · <span id="uptime">–</span> uptime</p>
   <div id="stale" hidden>lost contact with the router — showing last known data</div>
@@ -963,6 +973,9 @@ function render(d){
   const healthy=d.upstreams.filter(u=>u.healthy).length;
   $('pill-dot').className='dot '+(healthy===0?'bad':healthy===d.upstreams.length?'ok':'warn');
   $('pill-text').textContent=healthy+'/'+d.upstreams.length+' upstreams healthy';
+  const vp=$('vip-pill');
+  if(d.vip_active==null){vp.hidden=true;}
+  else{vp.hidden=false;$('vip-dot').className='dot '+(d.vip_active?'ok':'idle');$('vip-text').textContent=d.vip_active?'active node':'standby';}
   $('ups').innerHTML=d.upstreams.map(u=>{
     const pct=u.slots!=null?Math.min(100,Math.round(u.inflight/u.slots*100)):null;
     const barCls=pct==null?'':pct>=100?'bad':pct>=80?'warn':'';
@@ -1006,11 +1019,22 @@ fn favicon_reply(stream: &mut TcpStream) -> io::Result<()> {
     reply(stream, 200, "image/svg+xml", FAVICON_SVG)
 }
 
+/// Whether this host currently holds `vip` as a local address: keepalived
+/// adds the floating address to the interface while MASTER and removes it
+/// on failover, so binding the address (port 0, dropped immediately)
+/// succeeds exactly on the active node. The probe needs the router to
+/// share the host network namespace; in an isolated netns the address is
+/// never local and every host would report standby.
+fn holds_vip(vip: Ipv4Addr) -> bool {
+    std::net::TcpListener::bind((vip, 0)).is_ok()
+}
+
 /// `GET /api/stats`: the dashboard's JSON source - router totals plus one
 /// object per upstream (health, inflight, slots, slot holds, counters, last
-/// probe) plus one object per client project.
+/// probe) plus one object per client project, plus the `vip_active` flag
+/// (true/false, or null when ROUTER_VIP is unset).
 /// Built by hand with `json_escape`; the dashboard polls this every 2 s.
-fn stats_reply(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
+fn stats_reply(stream: &mut TcpStream, shared: &Shared, vip: Option<Ipv4Addr>) -> io::Result<()> {
     let body = {
         let st = shared.lock().unwrap();
         let inflight_total: usize = st.upstreams.iter().map(|u| u.inflight).sum();
@@ -1045,12 +1069,13 @@ fn stats_reply(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
                 json_escape(name), c.requests, c.errors, c.inflight, ups.join(","))
         }).collect();
         format!(
-            r#"{{"uptime_s":{},"requests_total":{},"retried_total":{},"errors_total":{},"inflight_total":{},"upstreams":[{}],"clients":[{}]}}"#,
+            r#"{{"uptime_s":{},"requests_total":{},"retried_total":{},"errors_total":{},"inflight_total":{},"vip_active":{},"upstreams":[{}],"clients":[{}]}}"#,
             st.started.elapsed().as_secs(),
             st.requests_total,
             st.retried_total,
             st.errors_total,
             inflight_total,
+            match vip { Some(v) => holds_vip(v).to_string(), None => "null".to_string() },
             upstreams.join(","),
             clients.join(",")
         )
@@ -1321,4 +1346,14 @@ mod tests {
         assert_eq!((c.inflight, c.errors, c.by_upstream[&0].inflight, c.by_upstream[&0].errors), (0, 1, 0, 1));
         assert!(st.upstreams[0].slot_holds[0].is_none());
     }
+    /// holds_vip is a bind probe: it succeeds only for addresses assigned
+    /// to this host. 127.0.0.1 is always local; TEST-NET-1 (192.0.2.0/24)
+    /// is reserved and never assigned, so both outcomes are deterministic
+    /// offline.
+    #[test]
+    fn holds_vip_probes_local_addresses() {
+        assert!(holds_vip(Ipv4Addr::LOCALHOST));
+        assert!(!holds_vip("192.0.2.1".parse().unwrap()));
+    }
+
 }
