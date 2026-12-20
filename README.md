@@ -88,6 +88,11 @@ automatically. `build-deploy.sh` mirrors that tag derivation and takes the
 target hosts from `DEPLOY_HOSTS` (space-separated ssh targets); after
 building, apply the infra config to recreate the router containers.
 
+The `image` workflow publishes the same image to GHCR
+(`ghcr.io/<owner>/llmrouter`) on every push to `main`, tagged
+`md5(src/main.rs)[0:12]` and `latest`; pull requests build it without
+pushing.
+
 Verify:
 
 ```sh
