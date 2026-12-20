@@ -1,0 +1,35 @@
+name: image
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    name: build + push deploy image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Tag contract: md5(src/main.rs)[0:12], the same derivation the
+      # out-of-repo deploy config and build-deploy.sh use.
+      - name: Compute tag from source hash
+        id: tag
+        run: echo "tag=$(md5sum src/main.rs | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - name: Build image
+        run: |
+          docker build \
+            -t "ghcr.io/${{ github.repository }}:${{ steps.tag.outputs.tag }}" \
+            -t "ghcr.io/${{ github.repository }}:latest" .
+      # PRs validate the build only; the registry push happens on main.
+      - name: Login and push to GHCR
+        if: github.event_name != 'pull_request'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "ghcr.io/${{ github.repository }}:${{ steps.tag.outputs.tag }}"
+          docker push "ghcr.io/${{ github.repository }}:latest"
