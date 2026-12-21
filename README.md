@@ -18,8 +18,10 @@ addresses, API key, listen port) comes from the environment.
 ## Behavior
 
 - **Routing:** designed for a fleet where every upstream serves the same
-  model(s), so the only decision is load: fewest in-flight requests wins. The
-  model name passes through untouched.
+  model(s), so the decisions are capacity and load: upstreams with a free
+  configured slot (`?slots=N`) win, fewest in-flight among them; a fully-held
+  upstream is used only when every healthy upstream is full. The model name
+  passes through untouched.
 - **Health:** a poller GETs `/health` on each upstream every 5 s; a connect
   failure or first-response failure demotes the upstream immediately.
 - **Retry:** a request is retried on another upstream only if nothing has been

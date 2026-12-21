@@ -7,7 +7,9 @@
 //! address. Everything deployment-specific comes from the environment.
 //!
 //! Routing: every healthy upstream carries the same model(s), so the only
-//! decision is load - fewest in-flight requests wins. Health comes from a
+//! decisions are capacity and load: upstreams with a free configured slot
+//! (`?slots=N`) win, fewest in-flight among them; a fully-held upstream is
+//! used only when every healthy upstream is full. Health comes from a
 //! 5 s /health poller plus immediate demotion on a connect or first-response
 //! failure. Responses pass through with their framing intact (chunked SSE
 //! stays chunked); a request is retried on another upstream only if nothing
@@ -108,8 +110,9 @@ struct ClientUpstream {
 impl Stats {
     /// Bookkeeping for one routed attempt: upstream and per-client counters
     /// plus the slot claim. Returns the claimed slot index, or `None` when
-    /// the upstream has no configured capacity or every slot is held - the
-    /// request still proxies, capacity is advisory, not an admission gate.
+    /// the upstream has no configured capacity or every slot is held.
+    /// Capacity guides `route_order`, not admission: a request still proxies
+    /// onto a full upstream when every healthy upstream is full.
     fn begin_attempt(&mut self, i: usize, client: &str) -> Option<usize> {
         let u = &mut self.upstreams[i];
         u.inflight += 1;
@@ -391,10 +394,28 @@ enum ProxyFail {
     Post, // a partial response went out; retrying would duplicate output
 }
 
-/// Route one client request to the healthy upstream with the fewest in-flight
-/// requests, failing over on pre-response errors. The candidate order is
-/// fixed when the request starts, so a demotion mid-request does not reshuffle
-/// remaining attempts. Updates the router-wide and per-upstream counters.
+/// Candidate order for one attempt: healthy upstreams not yet tried, with a
+/// free configured slot first (fewest in-flight among them), fully-held
+/// upstreams last (fewest in-flight among those). An upstream without
+/// configured capacity counts as never full. Stable ties keep config order.
+fn route_order(upstreams: &[Upstream], tried: &[usize]) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..upstreams.len())
+        .filter(|i| upstreams[*i].healthy && !tried.contains(i))
+        .collect();
+    idx.sort_by_key(|i| {
+        let u = &upstreams[*i];
+        (u.slots.map_or(false, |n| u.inflight >= n), u.inflight)
+    });
+    idx
+}
+
+/// Route one client request among the healthy upstreams, capacity-aware: a
+/// free configured slot wins over raw load, and a fully-held upstream is
+/// tried only when every healthy upstream is full. Each attempt picks and
+/// claims under one lock hold, so a burst of concurrent requests cannot
+/// route from a stale view and pile onto one upstream. Fails over on
+/// pre-response errors: the failed upstream is demoted and excluded from
+/// later attempts. Updates the router-wide and per-upstream counters.
 fn proxy(
     stream: &mut TcpStream,
     shared: &Shared,
@@ -410,21 +431,15 @@ fn proxy(
         st.requests_total += 1;
         st.clients.entry(client.to_string()).or_default().requests += 1;
     }
-    let order: Vec<usize> = {
-        let st = shared.lock().unwrap();
-        let mut idx: Vec<usize> = (0..st.upstreams.len()).filter(|i| st.upstreams[*i].healthy).collect();
-        idx.sort_by_key(|i| st.upstreams[*i].inflight);
-        idx
-    };
-    for (attempt, i) in order.iter().enumerate() {
-        let i = *i;
-        let (host, port) = {
-            let st = shared.lock().unwrap();
-            (st.upstreams[i].host.clone(), st.upstreams[i].port)
-        };
-        let slot = {
+    let mut tried: Vec<usize> = Vec::new();
+    loop {
+        let (i, host, port, slot, had_alt) = {
             let mut st = shared.lock().unwrap();
-            st.begin_attempt(i, client)
+            let order = route_order(&st.upstreams, &tried);
+            let Some(&i) = order.first() else { break };
+            let (host, port) = (st.upstreams[i].host.clone(), st.upstreams[i].port);
+            let slot = st.begin_attempt(i, client);
+            (i, host, port, slot, order.len() > 1)
         };
         let outcome = proxy_one(stream, &host, port, api_key, method, path, content_type, &body);
         let mut st = shared.lock().unwrap();
@@ -433,10 +448,10 @@ fn proxy(
             Ok(()) => return Ok(()),
             Err(ProxyFail::Pre) => {
                 st.upstreams[i].healthy = false;
-                if attempt + 1 < order.len() {
+                if had_alt {
                     st.retried_total += 1;
                 }
-                continue;
+                tried.push(i);
             }
             Err(ProxyFail::Post) => {
                 st.upstreams[i].healthy = false;
@@ -1328,6 +1343,27 @@ mod tests {
         st.end_attempt(0, "p3", Some(0), false);
         st.end_attempt(1, "p1", None, false);
         assert!(st.upstreams[0].slot_holds.iter().all(|h| h.is_none()));
+    }
+
+    /// Routing prefers a free configured slot over a fully-held upstream even
+    /// when the full one is less loaded, skips unhealthy upstreams, orders
+    /// ties by config order, and treats unconfigured capacity as never full.
+    #[test]
+    fn route_order_prefers_free_slots_then_least_inflight() {
+        let mut st = Stats {
+            started: Instant::now(), requests_total: 0, retried_total: 0, errors_total: 0,
+            upstreams: parse_upstreams("http://a:1?slots=4,http://b:2?slots=1,http://c:3"),
+            clients: HashMap::new(),
+        };
+        st.upstreams[0].inflight = 2; // 4 slots, not full
+        st.upstreams[1].inflight = 1; // 1 slot: full, and less loaded than a
+        assert_eq!(route_order(&st.upstreams, &[]), vec![2, 0, 1]);
+        assert_eq!(route_order(&st.upstreams, &[0]), vec![2, 1]); // tried upstreams drop out
+        st.upstreams[1].healthy = false;
+        assert_eq!(route_order(&st.upstreams, &[]), vec![2, 0]);
+        st.upstreams[1].healthy = true;
+        st.upstreams[1].inflight = 0; // free again: ties with c, config order
+        assert_eq!(route_order(&st.upstreams, &[]), vec![1, 2, 0]);
     }
 
     /// Per-client counters track requests, inflight, and errors, including
